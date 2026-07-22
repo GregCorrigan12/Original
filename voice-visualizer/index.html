@@ -1,0 +1,596 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Visualizer — Circuit Board</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #060a08; overflow: hidden; height: 100%; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: none; }
+  .hud {
+    position: fixed;
+    font-family: "Consolas", "Menlo", monospace;
+    font-size: 12px;
+    color: #7cffb2;
+    text-shadow: 0 0 4px rgba(124,255,178,0.6);
+    letter-spacing: 0.05em;
+    pointer-events: none;
+    user-select: none;
+    z-index: 10;
+  }
+  #stateTag { left: 14px; bottom: 12px; opacity: 0.85; }
+  #fpsTag { right: 14px; top: 12px; opacity: 0.85; display: none; }
+  #bootSkip { left: 14px; top: 12px; opacity: 0.5; }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="stateTag" class="hud">idle</div>
+<div id="fpsTag" class="hud">60 fps</div>
+<div id="bootSkip" class="hud"></div>
+<script>
+(function () {
+  "use strict";
+
+  // ---------- seeded RNG (mulberry32) so board layout + shot frames are reproducible ----------
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const params = new URLSearchParams(location.search);
+  const SEED = params.has("seed") ? parseInt(params.get("seed"), 10) : 1337;
+  let rng = mulberry32(SEED);
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const lerpColor = (c1, c2, t) => [
+    Math.round(lerp(c1[0], c2[0], t)),
+    Math.round(lerp(c1[1], c2[1], t)),
+    Math.round(lerp(c1[2], c2[2], t)),
+  ];
+
+  // ---------- canvas setup ----------
+  const canvas = document.getElementById("scene");
+  const ctx = canvas.getContext("2d");
+  const bakeCanvas = document.createElement("canvas");
+  const bctx = bakeCanvas.getContext("2d");
+
+  let W = 0, H = 0, DPR = 1;
+  let board = null;
+
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 1.25);
+    for (const c of [canvas, bakeCanvas]) {
+      c.width = Math.round(W * DPR);
+      c.height = Math.round(H * DPR);
+    }
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    board = generateBoard(W, H);
+    bakeBoard(board);
+    // headless Chrome fires a late initial resize that can clear the canvas after a
+    // synchronous render; re-render whatever we last had so shot screenshots aren't black.
+    if (shotFrozen) {
+      render();
+    }
+  }
+
+  // ---------- board / trace generation ----------
+  function pointOnEdge() {
+    const side = Math.floor(rng() * 4);
+    const a = rng();
+    if (side === 0) return { x: a * W, y: 0 };
+    if (side === 1) return { x: W, y: a * H };
+    if (side === 2) return { x: a * W, y: H };
+    return { x: 0, y: a * H };
+  }
+
+  function rectPerimeterPoint(rect, t) {
+    const per = 2 * (rect.w + rect.h);
+    let d = t * per;
+    if (d < rect.w) return { x: rect.x + d, y: rect.y, nx: 0, ny: -1 };
+    d -= rect.w;
+    if (d < rect.h) return { x: rect.x + rect.w, y: rect.y + d, nx: 1, ny: 0 };
+    d -= rect.h;
+    if (d < rect.w) return { x: rect.x + rect.w - d, y: rect.y + rect.h, nx: 0, ny: 1 };
+    d -= rect.w;
+    return { x: rect.x, y: rect.y + rect.h - d, nx: -1, ny: 0 };
+  }
+
+  function buildRoute(a, b) {
+    const style = rng() < 0.5 ? "L" : "Z";
+    if (style === "L") {
+      const bend = rng() < 0.5 ? { x: a.x, y: b.y } : { x: b.x, y: a.y };
+      return [a, bend, b];
+    }
+    const jitter = 0.3 + rng() * 0.4;
+    const bend1 = { x: a.x, y: lerp(a.y, b.y, jitter) };
+    const bend2 = { x: b.x, y: bend1.y };
+    return [a, bend1, bend2, b];
+  }
+
+  function withLengths(points) {
+    const cum = [0];
+    for (let i = 1; i < points.length; i++) {
+      const dx = points[i].x - points[i - 1].x;
+      const dy = points[i].y - points[i - 1].y;
+      cum.push(cum[i - 1] + Math.hypot(dx, dy));
+    }
+    return { points, cum, totalLength: cum[cum.length - 1] || 1 };
+  }
+
+  function pointAtT(trace, t) {
+    const target = clamp(t, 0, 1) * trace.totalLength;
+    const cum = trace.cum;
+    let i = 1;
+    while (i < cum.length - 1 && cum[i] < target) i++;
+    const segLen = cum[i] - cum[i - 1] || 1;
+    const local = (target - cum[i - 1]) / segLen;
+    const p0 = trace.points[i - 1], p1 = trace.points[i];
+    return {
+      x: lerp(p0.x, p1.x, local),
+      y: lerp(p0.y, p1.y, local),
+      angle: Math.atan2(p1.y - p0.y, p1.x - p0.x),
+    };
+  }
+
+  function generateBoard(w, h) {
+    rng = mulberry32(SEED); // regenerate deterministically from the same seed on every resize
+    const minDim = Math.min(w, h);
+    const chipW = clamp(minDim * 0.22, 120, 260);
+    const chipH = chipW * 0.62;
+    const chip = { x: w / 2 - chipW / 2, y: h / 2 - chipH / 2, w: chipW, h: chipH };
+
+    const numPins = 28;
+    const pins = [];
+    for (let i = 0; i < numPins; i++) {
+      const p = rectPerimeterPoint(chip, i / numPins);
+      const stub = 10 + rng() * 6;
+      pins.push({
+        base: { x: p.x, y: p.y },
+        tip: { x: p.x + p.nx * stub, y: p.y + p.ny * stub },
+      });
+    }
+
+    const numTraces = clamp(Math.floor((w * h) / 26000), 36, 72);
+    const traces = [];
+    for (let i = 0; i < numTraces; i++) {
+      const edge = pointOnEdge();
+      const pin = pins[i % numPins];
+      const route = buildRoute(edge, pin.tip);
+      traces.push(withLengths(route));
+    }
+
+    const ledCount = 10;
+    const ledPad = 20;
+    const cx = chip.x + chip.w / 2, cy = chip.y + chip.h / 2;
+    const leds = [];
+    for (let i = 0; i < ledCount; i++) {
+      const a = (i / ledCount) * Math.PI * 2;
+      leds.push({
+        x: cx + Math.cos(a) * (chip.w / 2 + ledPad),
+        y: cy + Math.sin(a) * (chip.h / 2 + ledPad),
+      });
+    }
+
+    return { chip, pins, traces, leds, cx, cy };
+  }
+
+  function bakeBoard(b) {
+    bctx.clearRect(0, 0, W, H);
+    bctx.fillStyle = "#060a08";
+    bctx.fillRect(0, 0, W, H);
+
+    // faint texture grid
+    bctx.strokeStyle = "rgba(30,70,55,0.08)";
+    bctx.lineWidth = 1;
+    const grid = 42;
+    bctx.beginPath();
+    for (let x = 0; x < W; x += grid) { bctx.moveTo(x, 0); bctx.lineTo(x, H); }
+    for (let y = 0; y < H; y += grid) { bctx.moveTo(0, y); bctx.lineTo(W, y); }
+    bctx.stroke();
+
+    // traces: wider dark groove, thinner lighter core
+    for (const trace of b.traces) {
+      bctx.beginPath();
+      trace.points.forEach((p, i) => (i === 0 ? bctx.moveTo(p.x, p.y) : bctx.lineTo(p.x, p.y)));
+      bctx.strokeStyle = "#12291f";
+      bctx.lineWidth = 3.5;
+      bctx.lineJoin = "round";
+      bctx.stroke();
+
+      bctx.beginPath();
+      trace.points.forEach((p, i) => (i === 0 ? bctx.moveTo(p.x, p.y) : bctx.lineTo(p.x, p.y)));
+      bctx.strokeStyle = "#1d4433";
+      bctx.lineWidth = 1.4;
+      bctx.stroke();
+
+      for (const p of trace.points) {
+        bctx.beginPath();
+        bctx.arc(p.x, p.y, 2.4, 0, Math.PI * 2);
+        bctx.fillStyle = "#215239";
+        bctx.fill();
+      }
+    }
+
+    // chip pin stubs + pads
+    for (const pin of b.pins) {
+      bctx.beginPath();
+      bctx.moveTo(pin.base.x, pin.base.y);
+      bctx.lineTo(pin.tip.x, pin.tip.y);
+      bctx.strokeStyle = "#3a6b52";
+      bctx.lineWidth = 2;
+      bctx.stroke();
+      bctx.beginPath();
+      bctx.arc(pin.tip.x, pin.tip.y, 2, 0, Math.PI * 2);
+      bctx.fillStyle = "#3a6b52";
+      bctx.fill();
+    }
+
+    // chip body
+    const c = b.chip;
+    roundRectPath(bctx, c.x, c.y, c.w, c.h, 8);
+    bctx.fillStyle = "#14201b";
+    bctx.fill();
+    bctx.strokeStyle = "#2e5540";
+    bctx.lineWidth = 2;
+    bctx.stroke();
+  }
+
+  function roundRectPath(g, x, y, w, h, r) {
+    g.beginPath();
+    g.moveTo(x + r, y);
+    g.arcTo(x + w, y, x + w, y + h, r);
+    g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r);
+    g.arcTo(x, y, x + w, y, r);
+    g.closePath();
+  }
+
+  // ---------- energy / state model ----------
+  const ENERGY_TARGETS = {
+    idle: { motion: 0.20, glow: 0.15 },
+    listening: { motion: 0.45, glow: 0.50 },
+    thinking: { motion: 1.00, glow: 0.60 },
+    speaking: { motion: 0.40, glow: 1.00 },
+  };
+  const COLOR_BASE = [124, 255, 178];
+  const COLOR_ALERT = [255, 70, 70];
+
+  const energy = { motion: 0.2, glow: 0.15 };
+  let thinkingWeight = 0, listeningWeight = 0, alertEnergy = 0;
+  let listeningWavePhase = 0;
+
+  function approach(current, target, dt, attackTau, releaseTau) {
+    const tau = target > current ? attackTau : releaseTau;
+    const k = 1 - Math.exp(-dt / tau);
+    return current + (target - current) * k;
+  }
+
+  // ---------- networking / bus state ----------
+  let netState = "idle", netLevel = 0, netAlert = false;
+  let smoothedLevel = 0, prevSmoothedLevel = 0;
+  let lastGoodFetch = performance.now();
+  let netFailStreak = 0;
+
+  const shotParam = params.get("shot");
+  const shotT = parseFloat(params.get("t") || "0");
+  const mockStateParam = params.get("mockstate");
+  const testMode = !!shotParam || !!mockStateParam;
+
+  async function pollState() {
+    if (testMode) return;
+    try {
+      const res = await fetch("/state", { cache: "no-store" });
+      if (!res.ok) throw new Error("bad status");
+      const data = await res.json();
+      netState = data.state;
+      netLevel = clamp(data.level, 0, 1);
+      netAlert = !!data.alert;
+      lastGoodFetch = performance.now();
+      netFailStreak = 0;
+    } catch (e) {
+      netFailStreak++;
+    }
+  }
+  if (!testMode) setInterval(pollState, 100);
+
+  function syntheticLevel(state, t) {
+    if (state !== "speaking") return 0.05;
+    return clamp(0.5 + 0.35 * Math.abs(Math.sin(t * 2.6)) + 0.1 * Math.abs(Math.sin(t * 7.1)), 0, 1);
+  }
+
+  // ---------- pulses ----------
+  const MAX_PULSES = 400;
+  const pulses = [];
+  let spawnAcc = 0;
+
+  function spawnPulse(dir, forcedTraceIdx) {
+    if (pulses.length >= MAX_PULSES) return;
+    const idx = forcedTraceIdx != null ? forcedTraceIdx : Math.floor(rng() * board.traces.length);
+    pulses.push({
+      traceIdx: idx,
+      t: dir > 0 ? 0 : 1,
+      dir,
+      speedMul: 0.85 + rng() * 0.3,
+      born: true,
+    });
+  }
+
+  function spawnRate(state, motionE) {
+    switch (state) {
+      case "idle": return 1.5;
+      case "listening": return 2.0;
+      case "thinking": return 14 * motionE;
+      case "speaking": return 5 + smoothedLevel * 10;
+      default: return 1.0;
+    }
+  }
+
+  function updatePulses(dt, state) {
+    const basePxPerSec = 230;
+    for (let i = pulses.length - 1; i >= 0; i--) {
+      const p = pulses[i];
+      const trace = board.traces[p.traceIdx];
+      const dtNorm = (basePxPerSec * energy.motion * p.speedMul * dt) / trace.totalLength;
+      p.t += p.dir * dtNorm;
+      if (p.t < 0 || p.t > 1) pulses.splice(i, 1);
+    }
+
+    spawnAcc += spawnRate(state, energy.motion) * dt;
+    while (spawnAcc >= 1) {
+      spawnAcc -= 1;
+      if (state === "speaking") spawnPulse(-1); // outward: chip -> edge
+      else if (state === "listening") spawnPulse(1); // inward: edge -> chip
+      else spawnPulse(rng() < 0.5 ? 1 : -1);
+    }
+
+    // listening: periodic synchronized inbound wave across many traces at once
+    if (state === "listening") {
+      listeningWavePhase += dt;
+      const period = 1.3;
+      if (listeningWavePhase >= period) {
+        listeningWavePhase -= period;
+        const count = Math.min(board.traces.length, 18);
+        for (let i = 0; i < count; i++) {
+          spawnPulse(1, Math.floor(rng() * board.traces.length));
+        }
+      }
+    }
+
+    // speaking: burst extra current on rising transients (syllable attack)
+    if (state === "speaking" && smoothedLevel - prevSmoothedLevel > 0.08) {
+      for (let i = 0; i < 4; i++) spawnPulse(-1);
+    }
+  }
+
+  function renderPulses(color) {
+    for (const p of pulses) {
+      const trace = board.traces[p.traceIdx];
+      const pos = pointAtT(trace, p.t);
+      const grad = ctx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, 7);
+      grad.addColorStop(0, `rgba(${color[0]},${color[1]},${color[2]},0.95)`);
+      grad.addColorStop(1, `rgba(${color[0]},${color[1]},${color[2]},0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 7, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let k = 1; k <= 3; k++) {
+        const tt = p.t - p.dir * k * 0.012;
+        if (tt < 0 || tt > 1) continue;
+        const tp = pointAtT(trace, tt);
+        ctx.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${0.25 / k})`;
+        ctx.beginPath();
+        ctx.arc(tp.x, tp.y, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // ---------- boot intro ----------
+  let bootDone = testMode;
+  let bootT = 0;
+  const BOOT_DURATION = 1.6;
+  function skipBoot() {
+    bootDone = true;
+    document.getElementById("bootSkip").textContent = "";
+  }
+  window.addEventListener("keydown", (e) => {
+    if (!bootDone) skipBoot();
+    if (e.key === "f" || e.key === "F") {
+      const el = document.getElementById("fpsTag");
+      el.style.display = el.style.display === "none" ? "block" : "none";
+    }
+    if (e.key === " ") e.preventDefault();
+  });
+  window.addEventListener("pointerdown", () => { if (!bootDone) skipBoot(); });
+
+  // ---------- main simulation step ----------
+  let simClockSeconds = 0;
+
+  function currentEffective() {
+    if (shotParam) {
+      return { state: shotParam, level: syntheticLevel(shotParam, simClockSeconds), alert: false };
+    }
+    if (mockStateParam) {
+      return { state: mockStateParam, level: syntheticLevel(mockStateParam, simClockSeconds), alert: false };
+    }
+    const stale = performance.now() - lastGoodFetch > 2000;
+    if (stale) return { state: "idle", level: 0, alert: false };
+    return { state: netState, level: netLevel, alert: netAlert };
+  }
+
+  function step(dt) {
+    simClockSeconds += dt;
+    const eff = currentEffective();
+    let state = eff.state;
+    if (!bootDone) state = "idle";
+
+    prevSmoothedLevel = smoothedLevel;
+    const levelK = 1 - Math.exp(-dt / 0.09);
+    smoothedLevel += (eff.level - smoothedLevel) * levelK;
+
+    const targets = ENERGY_TARGETS[state] || ENERGY_TARGETS.idle;
+    energy.motion = approach(energy.motion, targets.motion, dt, 0.5, 1.0);
+    energy.glow = approach(energy.glow, targets.glow, dt, 0.5, 1.0);
+
+    thinkingWeight = approach(thinkingWeight, state === "thinking" ? 1 : 0, dt, 0.3, 0.4);
+    listeningWeight = approach(listeningWeight, state === "listening" ? 1 : 0, dt, 0.3, 0.4);
+    alertEnergy = approach(alertEnergy, eff.alert ? 1 : 0, dt, 0.25, 0.5);
+
+    if (!bootDone) {
+      bootT += dt;
+      energy.motion = lerp(energy.motion, 1, clamp(bootT / BOOT_DURATION, 0, 1) * 0.4);
+      energy.glow = clamp(bootT / BOOT_DURATION, 0, 1);
+      if (bootT >= BOOT_DURATION) skipBoot();
+    }
+
+    updatePulses(dt, state);
+    return state;
+  }
+
+  // ---------- render ----------
+  let lastState = "idle";
+  function render() {
+    ctx.drawImage(bakeCanvas, 0, 0, W, H);
+
+    const color = lerpColor(COLOR_BASE, COLOR_ALERT, alertEnergy);
+
+    // listening convergence ring
+    if (listeningWeight > 0.01) {
+      const cycle = (listeningWavePhase / 1.3) % 1;
+      const maxR = Math.max(W, H) * 0.42;
+      const minR = Math.max(board.chip.w, board.chip.h) * 0.7;
+      const r = lerp(maxR, minR, cycle);
+      ctx.beginPath();
+      ctx.arc(board.cx, board.cy, r, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(${color[0]},${color[1]},${color[2]},${0.18 * listeningWeight * (1 - cycle)})`;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    // thinking LED ring (processing indicator)
+    if (thinkingWeight > 0.01) {
+      const n = board.leds.length;
+      const speed = 6.0;
+      const head = (simClockSeconds * speed) % n;
+      for (let i = 0; i < n; i++) {
+        let d = head - i;
+        d = ((d % n) + n) % n;
+        const bright = Math.max(0, 1 - d / 3) * thinkingWeight;
+        if (bright < 0.02) continue;
+        const led = board.leds[i];
+        ctx.beginPath();
+        ctx.arc(led.x, led.y, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${bright})`;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(led.x, led.y, 7, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${bright * 0.25})`;
+        ctx.fill();
+      }
+    }
+
+    renderPulses(color);
+
+    // chip core glow
+    const isSpeaking = lastState === "speaking";
+    const finalGlow = isSpeaking ? energy.glow * (0.15 + 0.85 * smoothedLevel) : energy.glow;
+    const breathing = 0.5 + 0.5 * Math.sin(simClockSeconds * 1.4);
+    const displayGlow = clamp(finalGlow * 0.85 + breathing * 0.06, 0, 1);
+    const coreR = Math.max(board.chip.w, board.chip.h) * (0.5 + 0.5 * displayGlow);
+    const grad = ctx.createRadialGradient(board.cx, board.cy, 0, board.cx, board.cy, coreR);
+    grad.addColorStop(0, `rgba(${color[0]},${color[1]},${color[2]},${0.85 * displayGlow + 0.1})`);
+    grad.addColorStop(1, `rgba(${color[0]},${color[1]},${color[2]},0)`);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(board.cx, board.cy, coreR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // alert screen-space flare
+    if (alertEnergy > 0.01) {
+      const beacon = 0.4 + 0.6 * Math.abs(Math.sin(simClockSeconds * 6));
+      const a = alertEnergy * beacon * 0.35;
+      const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.2, W / 2, H / 2, Math.max(W, H) * 0.75);
+      g.addColorStop(0, "rgba(255,40,40,0)");
+      g.addColorStop(1, `rgba(255,40,40,${a})`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // HUD
+    const tag = document.getElementById("stateTag");
+    const stale = !testMode && performance.now() - lastGoodFetch > 2000;
+    let label = lastState.toUpperCase();
+    if (stale) label += " (offline)";
+    if (alertEnergy > 0.5) label += " ALERT";
+    if (shotParam) label = `SHOT:${shotParam} t=${shotT}ms`;
+    else if (mockStateParam) label = `MOCK:${mockStateParam}`;
+    tag.textContent = label + `  lvl:${smoothedLevel.toFixed(2)}`;
+  }
+
+  // ---------- fps meter ----------
+  let fpsFrames = 0, fpsAcc = 0, fpsDisplay = 60;
+  function updateFps(dt) {
+    fpsFrames++;
+    fpsAcc += dt;
+    if (fpsAcc >= 0.5) {
+      fpsDisplay = Math.round(fpsFrames / fpsAcc);
+      fpsFrames = 0; fpsAcc = 0;
+      document.getElementById("fpsTag").textContent = fpsDisplay + " fps";
+    }
+  }
+
+  // ---------- main loop ----------
+  let shotFrozen = false;
+  let lastFrameTime = null;
+
+  function loop(now) {
+    if (lastFrameTime == null) lastFrameTime = now;
+    const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
+    lastFrameTime = now;
+    lastState = step(dt);
+    render();
+    updateFps(dt);
+    if (!shotFrozen) requestAnimationFrame(loop);
+  }
+
+  function runShot() {
+    const totalMs = isNaN(shotT) ? 0 : shotT;
+    const dtStep = 1000 / 60;
+    let simMs = 0;
+    while (simMs < totalMs) {
+      const stepMs = Math.min(dtStep, totalMs - simMs);
+      lastState = step(stepMs / 1000);
+      simMs += stepMs;
+    }
+    render();
+    shotFrozen = true;
+    document.getElementById("bootSkip").textContent = "";
+  }
+
+  window.addEventListener("resize", resize);
+  resize();
+
+  if (shotParam) {
+    runShot();
+  } else {
+    document.getElementById("bootSkip").textContent = bootDone ? "" : "press any key to skip intro";
+    requestAnimationFrame((t) => {
+      lastFrameTime = t;
+      requestAnimationFrame(loop);
+    });
+  }
+})();
+</script>
+</body>
+</html>
