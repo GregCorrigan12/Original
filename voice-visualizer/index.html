@@ -119,12 +119,18 @@
 
   function withLengths(points) {
     const cum = [0];
+    let minX = points[0].x, maxX = points[0].x, minY = points[0].y, maxY = points[0].y;
     for (let i = 1; i < points.length; i++) {
       const dx = points[i].x - points[i - 1].x;
       const dy = points[i].y - points[i - 1].y;
       cum.push(cum[i - 1] + Math.hypot(dx, dy));
+      minX = Math.min(minX, points[i].x); maxX = Math.max(maxX, points[i].x);
+      minY = Math.min(minY, points[i].y); maxY = Math.max(maxY, points[i].y);
     }
-    return { points, cum, totalLength: cum[cum.length - 1] || 1 };
+    return {
+      points, cum, totalLength: cum[cum.length - 1] || 1,
+      bbox: { minX, maxX, minY, maxY },
+    };
   }
 
   function pointAtT(trace, t) {
@@ -184,6 +190,61 @@
     return { chip, pins, traces, leds, cx, cy };
   }
 
+  function traceInView(trace, rect) {
+    if (!rect) return true;
+    const b = trace.bbox;
+    return b.maxX >= rect.minX && b.minX <= rect.maxX && b.maxY >= rect.minY && b.minY <= rect.maxY;
+  }
+
+  // Shared by the static bake (once, untransformed) and the live cinematic
+  // redraw (every frame, under the camera transform) so close-ups stay
+  // crisp instead of upscaling a rasterized bitmap.
+  function drawBoardGeometry(g, b, viewRect) {
+    for (const trace of b.traces) {
+      if (!traceInView(trace, viewRect)) continue;
+      g.beginPath();
+      trace.points.forEach((p, i) => (i === 0 ? g.moveTo(p.x, p.y) : g.lineTo(p.x, p.y)));
+      g.strokeStyle = "#12291f";
+      g.lineWidth = 3.5;
+      g.lineJoin = "round";
+      g.stroke();
+
+      g.beginPath();
+      trace.points.forEach((p, i) => (i === 0 ? g.moveTo(p.x, p.y) : g.lineTo(p.x, p.y)));
+      g.strokeStyle = "#1d4433";
+      g.lineWidth = 1.4;
+      g.stroke();
+
+      for (const p of trace.points) {
+        g.beginPath();
+        g.arc(p.x, p.y, 2.4, 0, Math.PI * 2);
+        g.fillStyle = "#215239";
+        g.fill();
+      }
+    }
+
+    for (const pin of b.pins) {
+      g.beginPath();
+      g.moveTo(pin.base.x, pin.base.y);
+      g.lineTo(pin.tip.x, pin.tip.y);
+      g.strokeStyle = "#3a6b52";
+      g.lineWidth = 2;
+      g.stroke();
+      g.beginPath();
+      g.arc(pin.tip.x, pin.tip.y, 2, 0, Math.PI * 2);
+      g.fillStyle = "#3a6b52";
+      g.fill();
+    }
+
+    const c = b.chip;
+    roundRectPath(g, c.x, c.y, c.w, c.h, 8);
+    g.fillStyle = "#14201b";
+    g.fill();
+    g.strokeStyle = "#2e5540";
+    g.lineWidth = 2;
+    g.stroke();
+  }
+
   function bakeBoard(b) {
     bctx.clearRect(0, 0, W, H);
     bctx.fillStyle = "#060a08";
@@ -198,51 +259,7 @@
     for (let y = 0; y < H; y += grid) { bctx.moveTo(0, y); bctx.lineTo(W, y); }
     bctx.stroke();
 
-    // traces: wider dark groove, thinner lighter core
-    for (const trace of b.traces) {
-      bctx.beginPath();
-      trace.points.forEach((p, i) => (i === 0 ? bctx.moveTo(p.x, p.y) : bctx.lineTo(p.x, p.y)));
-      bctx.strokeStyle = "#12291f";
-      bctx.lineWidth = 3.5;
-      bctx.lineJoin = "round";
-      bctx.stroke();
-
-      bctx.beginPath();
-      trace.points.forEach((p, i) => (i === 0 ? bctx.moveTo(p.x, p.y) : bctx.lineTo(p.x, p.y)));
-      bctx.strokeStyle = "#1d4433";
-      bctx.lineWidth = 1.4;
-      bctx.stroke();
-
-      for (const p of trace.points) {
-        bctx.beginPath();
-        bctx.arc(p.x, p.y, 2.4, 0, Math.PI * 2);
-        bctx.fillStyle = "#215239";
-        bctx.fill();
-      }
-    }
-
-    // chip pin stubs + pads
-    for (const pin of b.pins) {
-      bctx.beginPath();
-      bctx.moveTo(pin.base.x, pin.base.y);
-      bctx.lineTo(pin.tip.x, pin.tip.y);
-      bctx.strokeStyle = "#3a6b52";
-      bctx.lineWidth = 2;
-      bctx.stroke();
-      bctx.beginPath();
-      bctx.arc(pin.tip.x, pin.tip.y, 2, 0, Math.PI * 2);
-      bctx.fillStyle = "#3a6b52";
-      bctx.fill();
-    }
-
-    // chip body
-    const c = b.chip;
-    roundRectPath(bctx, c.x, c.y, c.w, c.h, 8);
-    bctx.fillStyle = "#14201b";
-    bctx.fill();
-    bctx.strokeStyle = "#2e5540";
-    bctx.lineWidth = 2;
-    bctx.stroke();
+    drawBoardGeometry(bctx, b, null);
   }
 
   function roundRectPath(g, x, y, w, h, r) {
@@ -284,7 +301,8 @@
   const shotParam = params.get("shot");
   const shotT = parseFloat(params.get("t") || "0");
   const mockStateParam = params.get("mockstate");
-  const testMode = !!shotParam || !!mockStateParam;
+  const camShotMs = params.has("camshot") ? parseFloat(params.get("camshot")) : null;
+  const testMode = !!shotParam || !!mockStateParam || camShotMs != null;
 
   async function pollState() {
     if (testMode) return;
@@ -396,6 +414,159 @@
     }
   }
 
+  // ---------- cinematic camera ----------
+  const TILT_ANGLE = (3.5 * Math.PI) / 180;
+  const FINALE_DURATION = 5.0;
+  const RUN_TARGET_DURATION = 30.0;
+  const PAN_SPEED = 260; // px/sec, matches the pulses' base speed for a consistent world-motion feel
+  const ZOOM_RATE = 0.6; // zoom-units/sec used only to derive a shot's duration from its zoom delta
+
+  const SHOT_TYPES = ["trace-glide", "chip-push", "via-detail", "diagonal", "vertical-descent"];
+  const WIDE_LIKE = { diagonal: true };
+
+  const camSeedParam = params.has("camseed") ? parseInt(params.get("camseed"), 10) : null;
+  let camRng = mulberry32(camSeedParam != null ? camSeedParam : 1);
+
+  let camActive = false;
+  let camDeck = [];
+  let camShotIndex = 0;
+  let camShotElapsed = 0;
+  let camFinaleStart = null;
+  const camState = { x: 0, y: 0, zoom: 1, tilt: 0 };
+  let fpsVisible = false;
+
+  function randomTrace() {
+    return board.traces[Math.floor(camRng() * board.traces.length)];
+  }
+
+  function randomBendPoint() {
+    const trace = randomTrace();
+    if (trace.points.length <= 2) return { x: trace.points[0].x, y: trace.points[0].y };
+    const idx = 1 + Math.floor(camRng() * (trace.points.length - 2));
+    return { x: trace.points[idx].x, y: trace.points[idx].y };
+  }
+
+  function buildShot(type) {
+    let a, b, zoomA, zoomB;
+    switch (type) {
+      case "trace-glide": {
+        const trace = randomTrace();
+        a = pointAtT(trace, 0.05 + camRng() * 0.1);
+        b = pointAtT(trace, 0.75 + camRng() * 0.15);
+        zoomA = zoomB = 2.0 + camRng() * 0.6;
+        break;
+      }
+      case "chip-push": {
+        a = { x: board.cx, y: board.cy };
+        b = {
+          x: board.cx + (camRng() - 0.5) * board.chip.w * 0.2,
+          y: board.cy + (camRng() - 0.5) * board.chip.h * 0.2,
+        };
+        zoomA = 1.3;
+        zoomB = 4.2 + camRng() * 0.8;
+        break;
+      }
+      case "via-detail": {
+        a = randomBendPoint();
+        b = randomBendPoint();
+        zoomA = 2.2;
+        zoomB = 5.5 + camRng() * 1.0;
+        break;
+      }
+      case "diagonal": {
+        const pairs = [[{ x: 0, y: 0 }, { x: W, y: H }], [{ x: W, y: 0 }, { x: 0, y: H }]];
+        const pick = pairs[Math.floor(camRng() * pairs.length)];
+        const flip = camRng() < 0.5;
+        a = flip ? pick[1] : pick[0];
+        b = flip ? pick[0] : pick[1];
+        zoomA = zoomB = 1.35 + camRng() * 0.25;
+        break;
+      }
+      case "vertical-descent": {
+        const x = W * (0.25 + camRng() * 0.5);
+        a = { x, y: 0 };
+        b = { x: x + (camRng() - 0.5) * W * 0.1, y: H };
+        zoomA = zoomB = 1.8 + camRng() * 0.3;
+        break;
+      }
+    }
+    const dist = Math.hypot(b.x - a.x, b.y - a.y);
+    const zoomDelta = Math.abs(zoomB - zoomA);
+    const rawDuration = Math.max(dist / PAN_SPEED, zoomDelta / ZOOM_RATE, 2.2);
+    return { type, a, b, zoomA, zoomB, rawDuration, isWideLike: !!WIDE_LIKE[type] };
+  }
+
+  function dealDeck() {
+    const n = 4 + Math.floor(camRng() * 3); // 4..6 regular shots, then the finale
+    const deck = [];
+    let lastType = null;
+    for (let i = 0; i < n; i++) {
+      let type;
+      do {
+        type = SHOT_TYPES[Math.floor(camRng() * SHOT_TYPES.length)];
+      } while (type === lastType || (i === n - 1 && WIDE_LIKE[type]));
+      lastType = type;
+      deck.push(buildShot(type));
+    }
+    const budget = RUN_TARGET_DURATION - FINALE_DURATION;
+    const rawTotal = deck.reduce((s, sh) => s + sh.rawDuration, 0);
+    const scale = budget / rawTotal;
+    for (const sh of deck) sh.duration = sh.rawDuration * scale;
+    return deck;
+  }
+
+  function setHudVisible(visible) {
+    document.getElementById("stateTag").style.display = visible ? "" : "none";
+    document.getElementById("bootSkip").style.display = visible ? "" : "none";
+    document.getElementById("fpsTag").style.display = visible && fpsVisible ? "block" : "none";
+  }
+
+  function startCameraRun() {
+    camRng = mulberry32(camSeedParam != null ? camSeedParam : (Math.random() * 4294967296) >>> 0);
+    camDeck = dealDeck();
+    camShotIndex = 0;
+    camShotElapsed = 0;
+    camFinaleStart = null;
+    camActive = true;
+    setHudVisible(false);
+  }
+
+  function bailCameraRun() {
+    camActive = false;
+    setHudVisible(true);
+  }
+
+  function stepCamera(dt) {
+    if (camShotIndex < camDeck.length) {
+      camShotElapsed += dt;
+      const sh = camDeck[camShotIndex];
+      const tt = clamp(camShotElapsed / sh.duration, 0, 1);
+      camState.x = lerp(sh.a.x, sh.b.x, tt);
+      camState.y = lerp(sh.a.y, sh.b.y, tt);
+      camState.zoom = lerp(sh.zoomA, sh.zoomB, tt);
+      camState.tilt = TILT_ANGLE;
+      if (camShotElapsed >= sh.duration) {
+        camShotIndex++;
+        camShotElapsed = 0;
+        if (camShotIndex >= camDeck.length) {
+          camFinaleStart = { x: camState.x, y: camState.y, zoom: camState.zoom, tilt: camState.tilt };
+        }
+      }
+    } else {
+      camShotElapsed += dt;
+      const tt = clamp(camShotElapsed / FINALE_DURATION, 0, 1);
+      const eased = 1 - Math.pow(1 - tt, 3); // the only deceleration in the whole run
+      camState.x = lerp(camFinaleStart.x, W / 2, eased);
+      camState.y = lerp(camFinaleStart.y, H / 2, eased);
+      camState.zoom = lerp(camFinaleStart.zoom, 1.0, eased);
+      camState.tilt = lerp(camFinaleStart.tilt, 0, eased);
+      if (camShotElapsed >= FINALE_DURATION) {
+        camActive = false;
+        setHudVisible(true);
+      }
+    }
+  }
+
   // ---------- boot intro ----------
   let bootDone = testMode;
   let bootT = 0;
@@ -405,12 +576,19 @@
     document.getElementById("bootSkip").textContent = "";
   }
   window.addEventListener("keydown", (e) => {
-    if (!bootDone) skipBoot();
+    if (!bootDone) { skipBoot(); return; }
     if (e.key === "f" || e.key === "F") {
-      const el = document.getElementById("fpsTag");
-      el.style.display = el.style.display === "none" ? "block" : "none";
+      fpsVisible = !fpsVisible;
+      document.getElementById("fpsTag").style.display = fpsVisible ? "block" : "none";
     }
-    if (e.key === " ") e.preventDefault();
+    if (e.key === " ") {
+      e.preventDefault();
+      // shot/camshot are frozen deterministic test frames; mockstate is a live
+      // preview aid and should still let the cinematic camera be driven interactively.
+      if (!shotParam && camShotMs == null) {
+        if (camActive) bailCameraRun(); else startCameraRun();
+      }
+    }
   });
   window.addEventListener("pointerdown", () => { if (!bootDone) skipBoot(); });
 
@@ -460,49 +638,43 @@
 
   // ---------- render ----------
   let lastState = "idle";
-  function render() {
-    ctx.drawImage(bakeCanvas, 0, 0, W, H);
 
-    const color = lerpColor(COLOR_BASE, COLOR_ALERT, alertEnergy);
+  function drawListeningRing(color) {
+    if (listeningWeight <= 0.01) return;
+    const cycle = (listeningWavePhase / 1.3) % 1;
+    const maxR = Math.max(W, H) * 0.42;
+    const minR = Math.max(board.chip.w, board.chip.h) * 0.7;
+    const r = lerp(maxR, minR, cycle);
+    ctx.beginPath();
+    ctx.arc(board.cx, board.cy, r, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(${color[0]},${color[1]},${color[2]},${0.18 * listeningWeight * (1 - cycle)})`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
 
-    // listening convergence ring
-    if (listeningWeight > 0.01) {
-      const cycle = (listeningWavePhase / 1.3) % 1;
-      const maxR = Math.max(W, H) * 0.42;
-      const minR = Math.max(board.chip.w, board.chip.h) * 0.7;
-      const r = lerp(maxR, minR, cycle);
+  function drawLedRing(color) {
+    if (thinkingWeight <= 0.01) return;
+    const n = board.leds.length;
+    const speed = 6.0;
+    const head = (simClockSeconds * speed) % n;
+    for (let i = 0; i < n; i++) {
+      let d = head - i;
+      d = ((d % n) + n) % n;
+      const bright = Math.max(0, 1 - d / 3) * thinkingWeight;
+      if (bright < 0.02) continue;
+      const led = board.leds[i];
       ctx.beginPath();
-      ctx.arc(board.cx, board.cy, r, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(${color[0]},${color[1]},${color[2]},${0.18 * listeningWeight * (1 - cycle)})`;
-      ctx.lineWidth = 2;
-      ctx.stroke();
+      ctx.arc(led.x, led.y, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${bright})`;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(led.x, led.y, 7, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${bright * 0.25})`;
+      ctx.fill();
     }
+  }
 
-    // thinking LED ring (processing indicator)
-    if (thinkingWeight > 0.01) {
-      const n = board.leds.length;
-      const speed = 6.0;
-      const head = (simClockSeconds * speed) % n;
-      for (let i = 0; i < n; i++) {
-        let d = head - i;
-        d = ((d % n) + n) % n;
-        const bright = Math.max(0, 1 - d / 3) * thinkingWeight;
-        if (bright < 0.02) continue;
-        const led = board.leds[i];
-        ctx.beginPath();
-        ctx.arc(led.x, led.y, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${bright})`;
-        ctx.fill();
-        ctx.beginPath();
-        ctx.arc(led.x, led.y, 7, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${bright * 0.25})`;
-        ctx.fill();
-      }
-    }
-
-    renderPulses(color);
-
-    // chip core glow
+  function drawChipGlow(color) {
     const isSpeaking = lastState === "speaking";
     const finalGlow = isSpeaking ? energy.glow * (0.15 + 0.85 * smoothedLevel) : energy.glow;
     const breathing = 0.5 + 0.5 * Math.sin(simClockSeconds * 1.4);
@@ -515,19 +687,22 @@
     ctx.beginPath();
     ctx.arc(board.cx, board.cy, coreR, 0, Math.PI * 2);
     ctx.fill();
+  }
 
-    // alert screen-space flare
-    if (alertEnergy > 0.01) {
-      const beacon = 0.4 + 0.6 * Math.abs(Math.sin(simClockSeconds * 6));
-      const a = alertEnergy * beacon * 0.35;
-      const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.2, W / 2, H / 2, Math.max(W, H) * 0.75);
-      g.addColorStop(0, "rgba(255,40,40,0)");
-      g.addColorStop(1, `rgba(255,40,40,${a})`);
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, W, H);
-    }
+  // Screen-space effect: drawn with the transform reset to identity so it
+  // covers the viewport uniformly regardless of camera pan/zoom/tilt.
+  function drawAlertFlare() {
+    if (alertEnergy <= 0.01) return;
+    const beacon = 0.4 + 0.6 * Math.abs(Math.sin(simClockSeconds * 6));
+    const a = alertEnergy * beacon * 0.35;
+    const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.2, W / 2, H / 2, Math.max(W, H) * 0.75);
+    g.addColorStop(0, "rgba(255,40,40,0)");
+    g.addColorStop(1, `rgba(255,40,40,${a})`);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
 
-    // HUD
+  function updateStateTag() {
     const tag = document.getElementById("stateTag");
     const stale = !testMode && performance.now() - lastGoodFetch > 2000;
     let label = lastState.toUpperCase();
@@ -536,6 +711,55 @@
     if (shotParam) label = `SHOT:${shotParam} t=${shotT}ms`;
     else if (mockStateParam) label = `MOCK:${mockStateParam}`;
     tag.textContent = label + `  lvl:${smoothedLevel.toFixed(2)}`;
+  }
+
+  function renderNormal() {
+    ctx.drawImage(bakeCanvas, 0, 0, W, H);
+    const color = lerpColor(COLOR_BASE, COLOR_ALERT, alertEnergy);
+    drawListeningRing(color);
+    drawLedRing(color);
+    renderPulses(color);
+    drawChipGlow(color);
+    drawAlertFlare();
+    updateStateTag();
+  }
+
+  function computeCamViewRect(pad) {
+    const halfW = (W / 2) / camState.zoom;
+    const halfH = (H / 2) / camState.zoom;
+    const diag = Math.hypot(halfW, halfH) * 1.3; // padded for the tilt rotation
+    return {
+      minX: camState.x - diag - pad, maxX: camState.x + diag + pad,
+      minY: camState.y - diag - pad, maxY: camState.y + diag + pad,
+    };
+  }
+
+  function renderCinematic() {
+    ctx.fillStyle = "#060a08";
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.translate(W / 2, H / 2);
+    ctx.rotate(camState.tilt);
+    ctx.scale(camState.zoom, camState.zoom);
+    ctx.translate(-camState.x, -camState.y);
+
+    const viewRect = computeCamViewRect(40);
+    drawBoardGeometry(ctx, board, viewRect);
+
+    const color = lerpColor(COLOR_BASE, COLOR_ALERT, alertEnergy);
+    drawListeningRing(color);
+    drawLedRing(color);
+    renderPulses(color);
+    drawChipGlow(color);
+
+    ctx.restore();
+    drawAlertFlare();
+  }
+
+  function render() {
+    if (camActive) renderCinematic();
+    else renderNormal();
   }
 
   // ---------- fps meter ----------
@@ -559,6 +783,7 @@
     const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
     lastFrameTime = now;
     lastState = step(dt);
+    if (camActive) stepCamera(dt);
     render();
     updateFps(dt);
     if (!shotFrozen) requestAnimationFrame(loop);
@@ -578,11 +803,30 @@
     document.getElementById("bootSkip").textContent = "";
   }
 
+  // Extends the shot harness to the cinematic camera: freezes a flythrough at
+  // a given ms so headless Chrome can screenshot mid-run frames deterministically.
+  function runCamShot(totalMs) {
+    startCameraRun();
+    const dtStep = 1000 / 60;
+    let simMs = 0;
+    while (simMs < totalMs && camActive) {
+      const stepMs = Math.min(dtStep, totalMs - simMs);
+      lastState = step(stepMs / 1000);
+      stepCamera(stepMs / 1000);
+      simMs += stepMs;
+    }
+    render();
+    shotFrozen = true;
+    document.getElementById("bootSkip").textContent = "";
+  }
+
   window.addEventListener("resize", resize);
   resize();
 
   if (shotParam) {
     runShot();
+  } else if (camShotMs != null) {
+    runCamShot(isNaN(camShotMs) ? 0 : camShotMs);
   } else {
     document.getElementById("bootSkip").textContent = bootDone ? "" : "press any key to skip intro";
     requestAnimationFrame((t) => {
