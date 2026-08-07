@@ -1,0 +1,134 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// --- Auth.js models -------------------------------------------------------
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  accounts      Account[]
+  sessions      Session[]
+}
+
+model Account {
+  id                       String  @id @default(cuid())
+  userId                   String
+  type                     String
+  provider                 String
+  providerAccountId        String
+  refresh_token            String?
+  access_token             String?
+  expires_at               Int?
+  token_type               String?
+  scope                    String?
+  id_token                 String?
+  session_state            String?
+  refresh_token_expires_in Int?
+  user                     User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// --- HOA management models -------------------------------------------------
+
+model Community {
+  id                String            @id @default(cuid())
+  name              String
+  addressLine1      String?
+  city              String?
+  state             String?
+  zip               String?
+  units             Int?
+  managementCompany String?
+  boardContactName  String?
+  boardContactEmail String?
+  boardContactPhone String?
+  notes             String?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+  complianceIssues  ComplianceIssue[]
+  events            CalendarEvent[]
+  emails            ImportedEmail[]
+
+  @@index([name])
+}
+
+model ComplianceIssue {
+  id          String    @id @default(cuid())
+  communityId String
+  community   Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  unitAddress String?
+  category    String    @default("general")
+  status      String    @default("open")
+  priority    String    @default("medium")
+  dueDate     DateTime?
+  resolvedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([communityId])
+  @@index([status])
+  @@index([dueDate])
+}
+
+model CalendarEvent {
+  id          String    @id @default(cuid())
+  communityId String
+  community   Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  title       String
+  type        String    @default("other")
+  dueDate     DateTime
+  recurrence  String    @default("none")
+  vendorName  String?
+  status      String    @default("upcoming")
+  notes       String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([communityId])
+  @@index([dueDate])
+}
+
+model ImportedEmail {
+  id                      String     @id @default(cuid())
+  communityId             String?
+  community               Community? @relation(fields: [communityId], references: [id], onDelete: SetNull)
+  gmailMessageId          String     @unique
+  gmailThreadId           String?
+  subject                 String
+  fromAddress             String
+  snippet                 String
+  receivedAt              DateTime
+  linkedComplianceIssueId String?
+  linkedEventId           String?
+  createdAt               DateTime   @default(now())
+
+  @@index([communityId])
+}
